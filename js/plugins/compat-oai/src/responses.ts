@@ -266,17 +266,27 @@ function toToolOutputItems(
  * System messages before the first other message become `instructions`.
  * Later ones stay in place as `developer` items: moving them to the front
  * would change what they apply to.
+ * @param options.chainedAfter Index of the stored model message the request
+ * chains onto. The messages up to it are not sent, except the leading system
+ * messages: the server does not keep `instructions`.
  * @returns The `input` items and the joined `instructions`, if any.
  */
 export function toOpenAIResponsesInput(
   messages: MessageData[],
-  options: { visualDetailLevel?: VisualDetailLevel; stateless: boolean }
+  options: {
+    visualDetailLevel?: VisualDetailLevel;
+    stateless: boolean;
+    chainedAfter?: number;
+  }
 ): { input: ResponseInputItem[]; instructions?: string } {
-  const { visualDetailLevel = 'auto', stateless } = options;
+  const { visualDetailLevel = 'auto', stateless, chainedAfter = -1 } = options;
   const input: ResponseInputItem[] = [];
   const instructions: string[] = [];
   const sentIds = new Set<string>();
-  for (const message of messages) {
+  let leadingSystem = 0;
+  while (messages[leadingSystem]?.role === 'system') leadingSystem++;
+  for (const [index, message] of messages.entries()) {
+    if (index >= leadingSystem && index <= chainedAfter) continue;
     switch (message.role) {
       case 'system': {
         const nonText = message.content.find((p) => p.text === undefined);
@@ -288,7 +298,7 @@ export function toOpenAIResponsesInput(
         }
         const text = message.content.map((p) => p.text).join('');
         if (!text) break;
-        if (input.length === 0) {
+        if (index < leadingSystem) {
           instructions.push(text);
         } else {
           input.push({ role: 'developer', content: text });
@@ -323,6 +333,28 @@ export function toOpenAIResponsesInput(
     input,
     instructions: instructions.length ? instructions.join('\n\n') : undefined,
   };
+}
+
+/**
+ * The newest model message with a stored `metadata.openai.responseId`: its
+ * index and that id. In a tool loop Genkit reuses the request config on every
+ * turn, so this id, not the configured one, is the response to chain onto.
+ */
+function chainPoint(
+  messages: MessageData[]
+): { index: number; responseId: string } | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const metadata = messages[i].metadata?.openai as
+      OpenAIMessageMetadata | undefined;
+    if (
+      messages[i].role === 'model' &&
+      metadata?.responseId &&
+      metadata.stored === true
+    ) {
+      return { index: i, responseId: metadata.responseId };
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -419,6 +451,10 @@ export function toOpenAIResponsesRequestBody(
     background,
     apiKey: _apiKey,
     timeout: _timeout,
+    previousResponseId,
+    previous_response_id: rawPreviousResponseId,
+    reasoningEffort,
+    reasoningSummary,
     ...passthrough
   } = request.config ?? {};
 
@@ -466,9 +502,25 @@ export function toOpenAIResponsesRequestBody(
     });
   }
 
+  const configPrevious = (previousResponseId ||
+    rawPreviousResponseId ||
+    undefined) as string | undefined;
+  const point =
+    configPrevious === undefined ? undefined : chainPoint(request.messages);
+  const previous = point?.responseId ?? configPrevious;
+  if (previous !== undefined && store === false) {
+    throw new GenkitError({
+      status: 'INVALID_ARGUMENT',
+      message:
+        "'previousResponseId' needs a stored response chain; it cannot be used with 'store: false'.",
+    });
+  }
+  const storeResponse = store ?? previous !== undefined;
+
   const { input, instructions } = toOpenAIResponsesInput(request.messages, {
     visualDetailLevel,
-    stateless: (store ?? false) === false,
+    stateless: storeResponse === false,
+    chainedAfter: point?.index,
   });
   const mergedInstructions =
     [instructions, configInstructions as string | undefined]
@@ -484,11 +536,19 @@ export function toOpenAIResponsesRequestBody(
     temperature,
     top_p: topP ?? passthrough.top_p,
     top_logprobs: topLogProbs ?? passthrough.top_logprobs,
-    store: store ?? false,
+    store: storeResponse,
+    previous_response_id: previous,
   };
   if (body.top_logprobs != null) {
     const callerInclude = Array.isArray(body.include) ? body.include : [];
     body.include = [...new Set([LOGPROBS_INCLUDE, ...callerInclude])];
+  }
+  if (reasoningEffort !== undefined || reasoningSummary !== undefined) {
+    body.reasoning = {
+      ...body.reasoning,
+      ...(reasoningEffort !== undefined ? { effort: reasoningEffort } : {}),
+      ...(reasoningSummary !== undefined ? { summary: reasoningSummary } : {}),
+    };
   }
 
   const tools = [
