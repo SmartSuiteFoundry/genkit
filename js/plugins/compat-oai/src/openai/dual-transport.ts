@@ -22,7 +22,7 @@ import type { PluginOptions } from '../index.js';
 import { openAIModelRunner, type InternalModelOptions } from '../model.js';
 import { openAIResponsesModelRunner } from '../responses.js';
 import { toModelName } from '../utils.js';
-import { resolveTransport } from './transport.js';
+import { isNonStreamingResponsesModel, resolveTransport } from './transport.js';
 
 /**
  * Defines an OpenAI text model that serves each request over Chat Completions
@@ -49,7 +49,8 @@ export function defineOpenAIModel<
   const responsesRunner = openAIResponsesModelRunner(
     modelName,
     client,
-    pluginOptions
+    pluginOptions,
+    { streaming: !isNonStreamingResponsesModel(modelName) }
   );
   return model(
     {

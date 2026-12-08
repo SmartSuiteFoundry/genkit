@@ -83,4 +83,55 @@ maybeDescribe('OpenAI Responses API (live)', () => {
     },
     TIMEOUT
   );
+
+  it(
+    'streams a Responses-only model',
+    async () => {
+      const { stream, response } = ai.generateStream({
+        model: openAI.model(RESPONSES_ONLY),
+        prompt: 'Count from 1 to 5, comma separated.',
+        config,
+      });
+      const chunks: string[] = [];
+      for await (const chunk of stream) chunks.push(chunk.text);
+      const res = await response;
+      expect(chunks.filter(Boolean).length).toBeGreaterThan(1);
+      expect(chunks.join('')).toBe(res.text);
+      expect(sent[sent.length - 1].body.stream).toBe(true);
+    },
+    TIMEOUT
+  );
+
+  it(
+    'sends required on every turn of the tool loop',
+    async () => {
+      const getWeather = ai.defineTool(
+        {
+          name: 'getWeather',
+          description: 'Returns the weather for a city.',
+          inputSchema: z.object({ city: z.string() }),
+        },
+        async ({ city }) => `Sunny, 21C in ${city}`
+      );
+      const start = sent.length;
+      // The model may stop calling the tool, so the loop ends either at maxTurns or on its own.
+      const outcome = await ai
+        .generate({
+          model: openAI.model(RESPONSES_ONLY),
+          prompt: 'What is the weather in Paris? Use the tool.',
+          tools: [getWeather],
+          toolChoice: 'required',
+          maxTurns: 2,
+          config,
+        })
+        .catch((e: unknown) => e);
+      if (outcome instanceof Error) {
+        expect(outcome.message).toMatch(/maximum tool call iterations/);
+      }
+      const turns = sent.slice(start);
+      expect(turns.length).toBeGreaterThan(1);
+      expect(turns.every((t) => t.body.tool_choice === 'required')).toBe(true);
+    },
+    TIMEOUT
+  );
 });
