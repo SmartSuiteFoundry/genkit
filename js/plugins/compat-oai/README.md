@@ -187,6 +187,22 @@ const result = await ai.generate({
 console.log(result.text);
 ```
 
+### Request and response mapping
+
+- `maxOutputTokens` is sent as `max_completion_tokens` by the `openAI` and
+  `xAI` plugins and as `max_tokens` by the `deepSeek` plugin. DeepSeek's
+  `maxTokens` wins over it. `openAICompatible` sends it only when
+  `tokenCapField` is set in the plugin options: `max_tokens`, or
+  `max_completion_tokens` for OpenAI or Azure OpenAI reasoning models.
+  Without `tokenCapField`, it logs a warning and drops `maxOutputTokens`.
+- `toolChoice` is sent as `tool_choice`, as given, when the request has tools.
+- `maxOutputTokens` and `toolChoice` win over raw `max_tokens`,
+  `max_completion_tokens` and `tool_choice` keys in `config`. A raw key is
+  sent only when its Genkit field is unset.
+- A refusal ends the response with `finishReason: 'blocked'` and the refusal
+  text in `finishMessage`. `ai.generate` then throws a
+  `GenerationBlockedError`.
+
 ### Mistral
 
 The `mistral` plugin uses Mistral's OpenAI-compatible API at
