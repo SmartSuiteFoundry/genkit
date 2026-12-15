@@ -23,11 +23,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/firebase/genkit/go/core"
@@ -853,4 +855,102 @@ func decodeErrorBody(t *testing.T, body []byte) wire.Error {
 		t.Fatalf("error body %q is not a JSON wire error: %v", body, err)
 	}
 	return e
+}
+
+func TestHandlerFailureLogLevel(t *testing.T) {
+	g := Init(context.Background())
+
+	tests := []struct {
+		name      string
+		err       error
+		wantLevel slog.Level
+	}{
+		{name: "invalid argument", err: status.Errorf(status.ErrInvalidSchema, "bad input"), wantLevel: slog.LevelWarn},
+		{name: "unauthenticated", err: status.Errorf(status.ErrUnauthenticated, "bad key"), wantLevel: slog.LevelWarn},
+		{name: "resource exhausted", err: status.Errorf(status.ErrResourceExhausted, "quota"), wantLevel: slog.LevelWarn},
+		{name: "internal", err: status.Errorf(status.ErrInternal, "boom"), wantLevel: slog.LevelError},
+		{name: "unclassified", err: errors.New("boom"), wantLevel: slog.LevelError},
+		{name: "connection reset by a dependency", err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, wantLevel: slog.LevelError},
+	}
+	for i, tt := range tests {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s stream=%v", tt.name, stream), func(t *testing.T) {
+				rec := &recordingHandler{}
+				prev := slog.Default()
+				slog.SetDefault(slog.New(rec))
+				t.Cleanup(func() { slog.SetDefault(prev) })
+
+				flow := DefineStreamingFlow(g, fmt.Sprintf("failLevel%d%v", i, stream),
+					func(context.Context, string, func(context.Context, string) error) (string, error) {
+						return "", tt.err
+					})
+				req := httptest.NewRequest("POST", "/", strings.NewReader(`{"data":"x"}`))
+				req.Header.Set("Content-Type", "application/json")
+				want := "request failed"
+				if stream {
+					req.Header.Set("Accept", "text/event-stream")
+					want = "streaming flow failed"
+				}
+				Handler(flow)(httptest.NewRecorder(), req)
+
+				if got := rec.messages(tt.wantLevel); !slices.Contains(got, want) {
+					t.Errorf("records at %v = %q, want %q", tt.wantLevel, got, want)
+				}
+				if tt.wantLevel != slog.LevelError {
+					if errs := rec.messages(slog.LevelError); len(errs) > 0 {
+						t.Errorf("ERROR records for a client error: %q", errs)
+					}
+				}
+			})
+		}
+	}
+}
+
+// brokenConnWriter fails every write the way a server does once the client
+// has gone.
+type brokenConnWriter struct {
+	*httptest.ResponseRecorder
+	err error
+}
+
+func (w brokenConnWriter) Write([]byte) (int, error) {
+	return 0, &net.OpError{Op: "write", Net: "tcp", Err: w.err}
+}
+
+func TestHandlerBrokenConnectionLogging(t *testing.T) {
+	g := Init(context.Background())
+
+	for i, errno := range []syscall.Errno{syscall.ECONNRESET, syscall.EPIPE} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v stream=%v", errno, stream), func(t *testing.T) {
+				rec := &recordingHandler{}
+				prev := slog.Default()
+				slog.SetDefault(slog.New(rec))
+				t.Cleanup(func() { slog.SetDefault(prev) })
+
+				flow := DefineStreamingFlow(g, fmt.Sprintf("brokenConn%d%v", i, stream),
+					func(ctx context.Context, _ string, cb func(context.Context, string) error) (string, error) {
+						if cb != nil {
+							if err := cb(ctx, "chunk"); err != nil {
+								return "", err
+							}
+						}
+						return "done", nil
+					})
+				req := httptest.NewRequest("POST", "/", strings.NewReader(`{"data":"x"}`))
+				req.Header.Set("Content-Type", "application/json")
+				if stream {
+					req.Header.Set("Accept", "text/event-stream")
+				}
+				Handler(flow)(brokenConnWriter{httptest.NewRecorder(), errno}, req)
+
+				if errs := rec.messages(slog.LevelError); len(errs) > 0 {
+					t.Errorf("ERROR records for a broken client connection: %q", errs)
+				}
+				if debug := rec.messages(slog.LevelDebug); !slices.Contains(debug, "client disconnected") {
+					t.Errorf("DEBUG records = %q, want %q", debug, "client disconnected")
+				}
+			})
+		}
+	}
 }

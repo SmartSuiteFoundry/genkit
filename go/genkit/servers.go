@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -163,7 +164,7 @@ func wrapHandler(h func(http.ResponseWriter, *http.Request) error) http.HandlerF
 					"duration", time.Since(start).Round(time.Millisecond),
 					"error", err)
 			} else if err != nil {
-				logger.Error(ctx, "request failed",
+				failureLog(err)(ctx, "request failed",
 					"method", r.Method,
 					"path", r.URL.Path,
 					"duration", time.Since(start).Round(time.Millisecond),
@@ -179,13 +180,44 @@ func wrapHandler(h func(http.ResponseWriter, *http.Request) error) http.HandlerF
 	}
 }
 
-// clientDisconnected reports whether err is the cancellation that follows the
-// client closing the connection: the request context is canceled and err
-// carries that cancellation. A disconnect is routine, not a server failure, so
-// callers log it at Debug rather than Error. A cancellation the action raised
-// on its own while the request is still live does not match.
+// clientDisconnected reports whether err follows the client closing the
+// connection: either the request context is canceled and err carries that
+// cancellation, or writing the response failed because the connection was
+// reset or closed. A disconnect is routine, not a server failure, so callers
+// log it at Debug rather than Error. A cancellation the action raised on its
+// own while the request is still live does not match, nor does a reset on a
+// connection the action made itself.
 func clientDisconnected(ctx context.Context, err error) bool {
+	if errors.Is(err, errResponseWrite) &&
+		(errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)) {
+		return true
+	}
 	return errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled)
+}
+
+// errResponseWrite marks a failure writing the response to the client.
+var errResponseWrite = errors.New("writing response")
+
+// responseWriteError marks a non-nil err from writing the response.
+func responseWriteError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", errResponseWrite, err)
+}
+
+// failureLog returns the function to log a failed request or flow with. A
+// status that puts the fault with the caller, such as bad input or the
+// caller's own credentials or quota, is logged at Warn; anything else is a
+// server failure and logged at Error.
+func failureLog(err error) func(context.Context, string, ...any) {
+	switch status.Of(err) {
+	case status.InvalidArgument, status.NotFound, status.FailedPrecondition,
+		status.Aborted, status.OutOfRange, status.ResourceExhausted,
+		status.Unauthenticated, status.PermissionDenied:
+		return logger.Warn
+	}
+	return logger.Error
 }
 
 // clientError returns the message and status to send a client for err. Both
@@ -344,7 +376,7 @@ func runWithStreaming(ctx context.Context, w http.ResponseWriter, run runJSONFun
 		// The SSE frame carries only the redacted message and this function
 		// returns nil, so wrapHandler never sees the error: this log is the
 		// only server-side record of the real failure.
-		logger.Error(ctx, "streaming flow failed", "error", err)
+		failureLog(err)(ctx, "streaming flow failed", "error", err)
 		if werr := writeSSEError(w, err); werr != nil {
 			return werr
 		}
@@ -403,7 +435,7 @@ func runWithDurableStreaming(ctx context.Context, w http.ResponseWriter, run run
 		// As in runWithStreaming: the wire carries only the redacted message
 		// and wrapHandler never sees the error, so log the real failure here.
 		// The durable record is no substitute: it expires with the stream.
-		logger.Error(durableCtx, "streaming flow failed", "error", err)
+		failureLog(err)(durableCtx, "streaming flow failed", "error", err)
 		durableStream.Error(durableCtx, err)
 		select {
 		case <-clientGone:
@@ -494,10 +526,10 @@ func writeResultResponse(w http.ResponseWriter, result json.RawMessage) error {
 	}
 	_, err = w.Write(data)
 	if err != nil {
-		return err
+		return responseWriteError(err)
 	}
 	_, err = w.Write([]byte("\n"))
-	return err
+	return responseWriteError(err)
 }
 
 // writeSSEResult writes a JSON result as a server-sent event for streaming requests.
@@ -525,7 +557,7 @@ func writeSSEEvent(w http.ResponseWriter, v any) error {
 		return err
 	}
 	_, err = fmt.Fprintf(w, "%s%s\n\n", wire.SSEDataPrefix, data)
-	return err
+	return responseWriteError(err)
 }
 
 func parseBoolQueryParam(r *http.Request, name string) (bool, error) {
